@@ -238,4 +238,188 @@ describe("1×1 여러 쪽 틀 표 + 글자처럼 취급 개체의 페이지 번�
       assert.equal(r.metadata?.pageCount, 1, fmt)
     }
   })
+
+  it("HWP5·HWPX 공통: 2×1 여러 쪽 레이아웃 표(머리행 + 본문칸, pageSpanning)도 flattenLayoutTables 에서 쪽 번호가 유지된다", async () => {
+    const pad = "가나다라마바사아자차카타파하 ".repeat(8)
+    const cellParas = [
+      para(textRun(`1쪽 도입 문단 ${pad}`), [seg(0)]),
+      para(textRun(`1쪽 둘째 문단 ${pad}`), [seg(2000)]),
+      para(textRun(`1쪽 셋째 문단 ${pad}`), [seg(4000)]),
+      para(textRun(`1쪽 넷째 문단 ${pad}`), [seg(6000)]),
+      para(textRun(`1쪽 다섯째 문단 ${pad}`), [seg(8000)]),
+      para(textRun(`1쪽 여섯째 문단 ${pad}`), [seg(10000)]),
+      para(`<hp:run charPrIDRef="0">${inlineTable("9", "표D", 50000)}</hp:run>`, [seg(0, 50000)]),
+      para(textRun("2쪽 표 뒤 문단"), [seg(52000)]),
+    ].join("")
+    for (const borderId of [1, 2]) {
+      const outer2x1 = `<hp:tbl id="1" zOrder="0" numberingType="TABLE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" pageBreak="CELL" repeatHeader="0" rowCnt="2" colCnt="1" cellSpacing="0" borderFillIDRef="${borderId}" noAdjust="0">` +
+        `<hp:sz width="42000" widthRelTo="ABSOLUTE" height="140000" heightRelTo="ABSOLUTE" protect="0"/>` +
+        `<hp:pos treatAsChar="0" affectLSpacing="0" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="PARA" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/>` +
+        `<hp:outMargin left="0" right="0" top="0" bottom="0"/><hp:inMargin left="141" right="141" top="141" bottom="141"/>` +
+        `<hp:tr><hp:tc name="" header="0" hasMargin="0" protect="0" editable="0" dirty="0" borderFillIDRef="${borderId}"><hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="TOP" linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0" hasTextRef="0" hasNumRef="0">${para(textRun("문서 상단 머리"), [seg(0)])}</hp:subList><hp:cellAddr colAddr="0" rowAddr="0"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="42000" height="4000"/><hp:cellMargin left="141" right="141" top="141" bottom="141"/></hp:tc></hp:tr>` +
+        `<hp:tr><hp:tc name="" header="0" hasMargin="0" protect="0" editable="0" dirty="0" borderFillIDRef="${borderId}"><hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="TOP" linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0" hasTextRef="0" hasNumRef="0">${cellParas}</hp:subList><hp:cellAddr colAddr="0" rowAddr="1"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="42000" height="136000"/><hp:cellMargin left="141" right="141" top="141" bottom="141"/></hp:tc></hp:tr></hp:tbl>`
+      const body = para(`<hp:run charPrIDRef="0">${secPr}${outer2x1}</hp:run>`, [seg(0)])
+      const formats = await bothFormats(body)
+      // borderId=1(투명 틀)은 HWP·HWPX 모두 풀리고, borderId=2(유선 pageSpanning 상자)는 HWP5 flattenLayoutTables 가 풀면서 쪽을 유지해야 한다
+      for (const [fmt, buf] of borderId === 1 ? formats : formats.filter(([f]) => f === "hwp")) {
+        const tag = `2x1-bf${borderId}/${fmt}`
+        const r = await parse(buf, { rowPages: true })
+        assert.ok(r.success, tag)
+        if (!r.success) continue
+        assert.equal(r.metadata?.pageMode, "layout", tag)
+        assert.equal(r.metadata?.pageCount, 2, tag)
+        const byText = (needle: string) => r.blocks.find(b => (b.text ?? "").includes(needle))?.pageNumber
+        const tD = r.blocks.find(b => b.table?.cells.some(row => row.some(c => c.text.includes("표D"))))
+        assert.equal(byText("문서 상단 머리"), 1, tag)
+        assert.equal(byText("1쪽 도입 문단"), 1, tag)
+        assert.equal(tD?.pageNumber, 2, tag)
+        assert.deepEqual(tD?.table?.rowPages?.map(x => `${x.start}-${x.end}:${x.source}`), ["2-2:layout", "2-2:layout"], tag)
+        assert.equal(byText("2쪽 표 뒤 문단"), 2, tag)
+      }
+    }
+  })
+})
+
+describe("HWP5 바이너리 특유 레코드 구조 회귀", async () => {
+  const { packHwp5 } = await import("./review48-hwp5.js")
+  const rec = (tagId: number, level: number, data: Buffer) => ({ tagId, level, size: data.length, data })
+  const paraHdr = () => Buffer.alloc(24)
+  const paraSeg = (v: number, vs = 1000, tp = 0, sp = 600) => {
+    const b = Buffer.alloc(36)
+    b.writeUInt32LE(tp, 0)
+    b.writeInt32LE(v, 4)
+    b.writeInt32LE(vs, 8)
+    b.writeInt32LE(vs, 12)
+    b.writeInt32LE(Math.round(vs * 0.85), 16)
+    b.writeInt32LE(sp, 20)
+    b.writeInt32LE(0, 24)
+    b.writeInt32LE(40000, 28)
+    return b
+  }
+  const textBuf = (s: string) => Buffer.from(s + "\r", "utf16le")
+  const extCtrlBuf = (code: number, idAscii: string) => {
+    const b = Buffer.alloc(16)
+    b.writeUInt16LE(code, 0)
+    b.write(idAscii, 2, "latin1")
+    b.writeUInt16LE(code, 14)
+    return b
+  }
+  const borderFillRec = (visible: boolean) => {
+    const b = Buffer.alloc(40)
+    if (visible) {
+      for (let k = 0; k < 4; k++) {
+        b[2 + 6 * k] = 1
+        b[2 + 6 * k + 1] = 1
+      }
+    }
+    return rec(0x14, 0, b)
+  }
+  const pageDefRec = () => {
+    const b = Buffer.alloc(40)
+    b.writeUInt32LE(59528, 0)
+    b.writeUInt32LE(84188, 4)
+    b.writeUInt32LE(8504, 8)
+    b.writeUInt32LE(8504, 12)
+    b.writeUInt32LE(5668, 16)
+    b.writeUInt32LE(4252, 20)
+    b.writeUInt32LE(4252, 24)
+    b.writeUInt32LE(4252, 28)
+    return rec(0x49, 2, b)
+  }
+  const tblCtrl = (treatAsChar: boolean, height: number) => {
+    const b = Buffer.alloc(48)
+    b.write(" lbt", 0, "latin1")
+    b.writeUInt32LE((treatAsChar ? 1 : 0) | (2 << 3) | (1 << 21), 4)
+    b.writeUInt32LE(42000, 16)
+    b.writeUInt32LE(height, 20)
+    return b
+  }
+  const tblBody = (rows: number, cols: number, split = 2) => {
+    const b = Buffer.alloc(22 + rows * 2)
+    b.writeUInt32LE(split, 0)
+    b.writeUInt16LE(rows, 4)
+    b.writeUInt16LE(cols, 6)
+    for (const o of [10, 12, 14, 16]) b.writeInt16LE(141, o)
+    for (let r = 0; r < rows; r++) b.writeUInt16LE(cols, 18 + r * 2)
+    return b
+  }
+  const cellLh = (row: number, col: number, height: number, bfId: number, shortLen?: number) => {
+    const b = Buffer.alloc(shortLen ?? 47)
+    b.writeUInt16LE(1, 0)
+    b.writeUInt16LE(col, 8)
+    b.writeUInt16LE(row, 10)
+    b.writeUInt16LE(1, 12)
+    b.writeUInt16LE(1, 14)
+    if (b.length >= 24) {
+      b.writeUInt32LE(42000, 16)
+      b.writeUInt32LE(height, 20)
+    }
+    if (b.length >= 34) b.writeUInt16LE(bfId, 32)
+    return b
+  }
+  const captionLh = () => {
+    // 캡션 LIST_HEADER (22B): offset 10 에 큰 값(0x0123)이 들어 있어 셀로 오독하면 행 번호·행 수가 깨진다
+    const b = Buffer.alloc(22)
+    b.writeUInt16LE(1, 0)
+    b.writeUInt32LE(0x01230002, 8)
+    b.writeUInt32LE(0x00450000, 12)
+    return b
+  }
+
+  it("바깥·중첩 표의 TABLE 앞 캡션 LIST_HEADER, 칸 안 CTRL_DATA, 분할 PARA_TEXT, 접힌 PUA, borderFillId=0 을 모두 정확히 처리한다", async () => {
+    const nestedTblRecs = [
+      rec(0x47, 3, tblCtrl(true, 48000)),
+      // 중첩 표의 캡션 LIST_HEADER (TABLE 앞) — 행 수 오독 방지 검증
+      rec(0x48, 4, captionLh()),
+      rec(0x42, 4, paraHdr()), rec(0x43, 5, textBuf("중첩표 캡션")), rec(0x45, 5, paraSeg(0)),
+      rec(0x4d, 4, tblBody(2, 1, 0)),
+      rec(0x48, 4, cellLh(0, 0, 24000, 2)),
+      rec(0x42, 4, paraHdr()), rec(0x43, 5, textBuf("항목")), rec(0x45, 5, paraSeg(0)),
+      rec(0x48, 4, cellLh(1, 0, 24000, 2)),
+      rec(0x42, 4, paraHdr()), rec(0x43, 5, textBuf("중첩표값")), rec(0x45, 5, paraSeg(0)),
+    ]
+
+    const section = [
+      rec(0x42, 0, paraHdr()),
+      rec(0x43, 1, Buffer.concat([extCtrlBuf(2, "dces"), extCtrlBuf(11, " lbt"), Buffer.from("\r", "utf16le")])),
+      rec(0x45, 1, paraSeg(0)),
+      rec(0x47, 1, Buffer.from("dces", "latin1")),
+      pageDefRec(),
+      rec(0x47, 1, tblCtrl(false, 200000)),
+      // 바깥 표의 캡션 LIST_HEADER (TABLE 앞) — 셀 오독 방지 검증
+      rec(0x48, 2, captionLh()),
+      rec(0x42, 2, paraHdr()), rec(0x43, 3, textBuf("바깥 표 캡션")), rec(0x45, 3, paraSeg(0)),
+      rec(0x4d, 2, tblBody(1, 1, 2)),
+      // borderFillId=0 (34B 최소 LIST_HEADER → 선 없음 틀로 풀려야 함)
+      rec(0x48, 2, cellLh(0, 0, 200000, 0, 34)),
+      // 칸 안 level 2 CTRL_DATA (칸 문단 앞에 있어도 스캔이 끊기지 않아야 함)
+      rec(0x57, 2, Buffer.alloc(8)),
+      // 1쪽 문단
+      rec(0x42, 2, paraHdr()), rec(0x43, 3, textBuf("1쪽 본문")), rec(0x45, 3, paraSeg(0)),
+      // 2쪽: 글자처럼 취급 중첩 표 (CTRL_HEADER 가 PARA_LINE_SEG 보다 앞에 와도 처리, vertpos=0 연속 넘김)
+      rec(0x42, 2, paraHdr()),
+      rec(0x43, 3, Buffer.concat([extCtrlBuf(11, " lbt"), Buffer.from("\r", "utf16le")])),
+      ...nestedTblRecs,
+      rec(0x45, 3, paraSeg(0, 48000)),
+      // 3쪽: 분할된 PARA_TEXT + 한컴 접힌 PUA(\uA12B → "(인)")
+      rec(0x42, 2, paraHdr()),
+      rec(0x43, 3, Buffer.from("\uA12B 3쪽 ", "utf16le")),
+      rec(0x43, 3, textBuf("서명란 문단")),
+      rec(0x45, 3, paraSeg(0)),
+    ]
+
+    const hwp = packHwp5([section], { docInfo: [borderFillRec(false), borderFillRec(true)] })
+    const r = await parse(hwp, { rowPages: true })
+    assert.ok(r.success)
+    if (!r.success) return
+    assert.equal(r.metadata?.pageMode, "layout")
+    assert.equal(r.metadata?.pageCount, 3)
+
+    const byText = (needle: string) => r.blocks.find(b => (b.text ?? "").includes(needle))?.pageNumber
+    const innerTbl = r.blocks.find(b => b.table?.cells.some(row => row.some(c => c.text.includes("중첩표값"))))
+    assert.equal(byText("1쪽 본문"), 1)
+    assert.equal(innerTbl?.pageNumber, 2)
+    assert.deepEqual(innerTbl?.table?.rowPages?.map(x => `${x.start}-${x.end}:${x.source}`), ["2-2:layout", "2-2:layout"])
+    assert.equal(byText("서명란 문단"), 3)
+  })
 })
