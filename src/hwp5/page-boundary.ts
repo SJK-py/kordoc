@@ -75,17 +75,22 @@ function tableIntraBreaks(records: HwpRecord[], start: number, end: number) {
       carried = bottom = 0
       margins = rec.data.length >= 32 ? rec.data.readUInt16LE(28) + rec.data.readUInt16LE(30) : 282
     } else if (rec.tagId === TAG_PARA_LINE_SEG && rec.level === 3 && cell) {
-      // 같은 vertpos 는 글 있는 문단의 첫 줄만 쪽 나눔으로 본다. 칸 첫 문단이 아닌 단 정의 문단(뒤따르는 CTRL_HEADER "cold")은 줄을 0 부터
-      // 다시 센다(hwpx/page-boundary.ts paraBacks)
-      let same = false
-      for (let j = i - 1; j > start && records[j].level >= 3; j--) if (records[j].tagId === TAG_PARA_TEXT && records[j].level === 3) same = recordText(records[j].data).trim() !== ""
-      for (let j = i + 1; same && j < end && records[j].level >= 3; j++) {
-        if (records[j].tagId === TAG_CTRL_HEADER && records[j].level === 3 && records[j].data.length >= 4 && records[j].data.readUInt32LE(0) === CTRL_ID_COLD) same = false
+      // 같은 vertpos 는 글이나 글자처럼 놓은 개체가 있는 문단의 첫 줄만 쪽 나눔으로 본다. 칸 첫 문단이 아닌 단 정의 문단(뒤따르는
+      // CTRL_HEADER "cold")은 줄을 0 부터 다시 센다(hwpx/page-boundary.ts paraBacks)
+      let same = false, hasCold = false
+      for (let j = i - 1; j > start && records[j].level >= 3; j--) if (records[j].tagId === TAG_PARA_TEXT && records[j].level === 3) same ||= recordText(records[j].data).trim() !== ""
+      for (let j = i + 1; j < end && records[j].level >= 3; j++) {
+        const q = records[j]
+        if (q.tagId !== TAG_CTRL_HEADER || q.level !== 3 || q.data.length < 4) continue
+        const cid = q.data.readUInt32LE(0)
+        if (cid === CTRL_ID_COLD && prevV > Number.NEGATIVE_INFINITY) hasCold = true
+        else if (q.data.length >= 8 && OBJECT_CTRLS.has(cid) && (q.data.readUInt32LE(4) & 1) === 1) same = true
       }
+      if (hasCold) same = false
       for (let off = 0; off + 36 <= rec.data.length; off += 36) {
         const v = rec.data.readInt32LE(off + 4), h = rec.data.readInt32LE(off + 24), vs = rec.data.readInt32LE(off + 8)
-        // 자리를 차지한 앞 줄과 같은 vertpos 가 같거나 왼쪽에서 다시 와도 쪽 나눔(첫 줄만 앞 쪽에 남긴 칸, hwpx/page-boundary.ts rolledBack)
-        if (v < prevV || (same && off === 0 && v === prevV && h <= prevH && bottom + prevSp > v && vs > 0)) { cell.resets++; carried += prevSp }
+        // 자리를 차지한 앞 줄과 같은 vertpos 가 같거나 왼쪽에서 다시 와도 쪽 나눔(첫 줄만 앞 쪽에 남긴 칸 또는 문단 안 둘째 줄부터 vertpos=0 으로 넘어간 줄)
+        if (v < prevV || (same && (off === 0 || v === 0) && v === prevV && h <= prevH && bottom + prevSp > v && vs > 0)) { cell.resets++; carried += prevSp }
         prevV = v
         prevH = h
         prevSp = rec.data.readInt32LE(off + 20)
@@ -95,6 +100,111 @@ function tableIntraBreaks(records: HwpRecord[], start: number, end: number) {
   }
   closeCell()
   return { breaks: bandBreaks(cells), splittable, tail, tailBase }
+}
+
+/**
+ * 칸 안에서 쪽을 넘는(줄 vertpos 되돌림) 칸의 직접 문단마다 쪽과, 칸 문단 안 글자처럼 놓은 개체(표·그림·도형)의 쪽 (hwpx/page-boundary.ts cellParaPages 와 대칭).
+ * 칸 글을 문단으로 풀 때(틀 표 풀기) 문단·글자처럼 놓은 개체가 놓인 쪽을 복원한다.
+ */
+function hwp5CellParaPages(
+  records: HwpRecord[],
+  start: number,
+  end: number,
+  base: number,
+  out: Map<number, CellParaPage[]>,
+  rowPages: Map<number, number[]>,
+  ctrlPages: Map<number, number>,
+  rowStart?: number[],
+): void {
+  type InlineMark = { ctrlIdx: number; rows: number; reset: number }
+  const cells: Array<{ lhIdx: number; row: number; span: number; paras: Array<{ text: string; resets: number; inlines: InlineMark[] }>; resets: number }> = []
+  for (let i = start; i < end; i++) {
+    const lh = records[i]
+    if (lh.tagId !== TAG_LIST_HEADER || lh.level !== 2 || lh.data.length < 12) continue
+    const row = lh.data.readUInt16LE(10)
+    const span = lh.data.length >= 16 ? Math.max(1, lh.data.readUInt16LE(14)) : 1
+    let cellEnd = i + 1
+    while (cellEnd < end && (records[cellEnd].level > 2 || (records[cellEnd].level === 2 && records[cellEnd].tagId === TAG_PARA_HEADER))) cellEnd++
+    let prevV = Number.NEGATIVE_INFINITY, prevH = 0, prevSp = 0, bottom = 0, resets = 0
+    const paras: Array<{ text: string; resets: number; inlines: InlineMark[] }> = []
+    for (let pi = i + 1; pi < cellEnd;) {
+      if (records[pi].tagId !== TAG_PARA_HEADER || records[pi].level !== 2) { pi++; continue }
+      let pe = pi + 1
+      while (pe < cellEnd && records[pe].level > 2) pe++
+      let paraTextBuf: Buffer | undefined, text = "", hasInlineObj = false, hasCold = false, ctrlCount = 0
+      const segRecs: Buffer[] = []
+      const inlineObjs: Array<{ ctrlIdx: number; ord: number; rows: number }> = []
+      for (let y = pi + 1; y < pe; y++) {
+        const q = records[y]
+        if (q.level !== 3) continue
+        if (q.tagId === TAG_PARA_TEXT) { paraTextBuf = q.data; text = recordText(q.data) }
+        else if (q.tagId === TAG_PARA_LINE_SEG) segRecs.push(q.data)
+        else if (q.tagId === TAG_CTRL_HEADER && q.data.length >= 4) {
+          const ord = ctrlCount++
+          const cid = q.data.readUInt32LE(0)
+          if (cid === CTRL_ID_COLD && prevV > Number.NEGATIVE_INFINITY) hasCold = true
+          else if (q.data.length >= 8 && OBJECT_CTRLS.has(cid) && (q.data.readUInt32LE(4) & 1) === 1) {
+            hasInlineObj = true
+            let rows = 0
+            if (cid === CTRL_ID_TBL) {
+              let te = y + 1
+              while (te < pe && records[te].level > 3) te++
+              for (let z = y + 1; z < te; z++) {
+                const tr = records[z]
+                if (tr.level !== 4) continue
+                if (tr.tagId === TAG_TABLE && tr.data.length >= 8) rows = Math.max(rows, tr.data.readUInt16LE(4))
+                else if (tr.tagId === TAG_LIST_HEADER && tr.data.length >= 16) rows = Math.max(rows, tr.data.readUInt16LE(10) + Math.max(1, tr.data.readUInt16LE(14)))
+              }
+            }
+            if (cid === CTRL_ID_TBL || cid === CTRL_ID_GSO) inlineObjs.push({ ctrlIdx: y, ord, rows })
+          }
+        }
+      }
+      const same = !rowStart && !hasCold && (text.trim() !== "" || hasInlineObj)
+      let paraReset = resets, segIdx = 0
+      const lineResets: Array<[number, number]> = []
+      for (const data of segRecs) {
+        for (let off = 0; off + 36 <= data.length; off += 36) {
+          const tp = data.readUInt32LE(off)
+          const v = data.readInt32LE(off + 4), h = data.readInt32LE(off + 24), vs = data.readInt32LE(off + 8)
+          const back = v < prevV || (same && (segIdx === 0 || v === 0) && v === prevV && h <= prevH && bottom + prevSp > v && vs > 0)
+          if (back) resets++
+          if (segIdx === 0) paraReset = resets
+          lineResets.push([tp, resets])
+          prevV = v
+          prevH = h
+          prevSp = data.readInt32LE(off + 20)
+          bottom = v + vs
+          segIdx++
+        }
+      }
+      const inlines: InlineMark[] = inlineObjs.map(({ ctrlIdx, ord, rows }) => {
+        let r = paraReset
+        if (paraTextBuf && lineResets.length) {
+          const pos = ctrlCharPos(paraTextBuf, ord)
+          if (pos >= 0) for (const [tp, lr] of lineResets) if (tp <= pos) r = lr
+        }
+        return { ctrlIdx, rows, reset: r }
+      })
+      paras.push({ text, resets: paraReset, inlines })
+      pi = pe
+    }
+    cells.push({ lhIdx: i, row, span, paras, resets })
+    i = cellEnd - 1
+  }
+  const rowMax = new Map<number, number>()
+  for (const c of cells) if (c.span <= 1) rowMax.set(c.row, Math.max(rowMax.get(c.row) ?? 0, c.resets))
+  for (const c of cells) {
+    if (!c.resets || (rowStart && (c.span > 1 || c.resets < (rowMax.get(c.row) ?? 0)))) continue
+    let startPage = base + (rowStart?.[c.row] ?? 0)
+    if (!rowStart) for (const [r, m] of rowMax) if (r < c.row) startPage += m
+    out.set(c.lhIdx, c.paras.map(p => ({ text: p.text, page: startPage + p.resets })))
+    for (const p of c.paras) for (const t of p.inlines) {
+      const pg = startPage + t.reset
+      if (t.rows > 0 && (!!rowStart || !rowPages.has(t.ctrlIdx))) rowPages.set(t.ctrlIdx, new Array<number>(t.rows).fill(pg))
+      if (pg > base) ctrlPages.set(t.ctrlIdx, pg)
+    }
+  }
 }
 
 /**
@@ -145,6 +255,7 @@ function detectPass(records: HwpRecord[], reflowFrom: Set<number>): Hwp5SectionP
   let cur = 0
   let prevV = Number.NEGATIVE_INFINITY
   let prevH = Number.NEGATIVE_INFINITY
+  let prevSegEnd = 0
   let first = true
   let suppressMidReset = false
   let parasWithSegs = 0
@@ -186,32 +297,43 @@ function detectPass(records: HwpRecord[], reflowFrom: Set<number>): Hwp5SectionP
     let firstV = 0, segEnd = Number.NaN, hasText = false
     /** 문단의 top-level 표: CTRL_HEADER 자리·끝·칸 안 되돌림·나눔 여부 */
     const tables: Array<[number, number, number, boolean, number, number]> = []
+    /** 문단의 글자처럼 놓은 개체(표·그림·도형) CTRL_HEADER 자리 */
+    const inlineCtrls: number[] = []
     const segList: ReflowSeg[] = []
-    /** 줄마다 [글자 자리(textpos), 쪽], 컨트롤 레코드 자리 → 문단 안 몇째 컨트롤, 문단 글 (글자처럼 놓은 표의 줄 쪽, inlineTablePages) */
+    /** 줄마다 [글자 자리(textpos), 쪽], 컨트롤 레코드 자리 → 문단 안 몇째 컨트롤, 문단 글 (글자처럼 놓은 개체의 줄 쪽) */
     const linePos: Array<[number, number]> = [], ctrlOrd = new Map<number, number>()
     let paraText: Buffer | undefined
     for (let k = i + 1; k < j; k++) {
       const r = records[k]
       if (r.tagId === TAG_PARA_TEXT && r.level === 1) { hasText ||= recordText(r.data).trim() !== ""; paraText = r.data }
-      if (r.tagId === TAG_CTRL_HEADER && r.level === 1) ctrlOrd.set(k, ctrlOrd.size)
+      if (r.tagId === TAG_CTRL_HEADER && r.level === 1) {
+        ctrlOrd.set(k, ctrlOrd.size)
+        if (r.data.length >= 8) {
+          const cid = r.data.readUInt32LE(0)
+          if ((cid === CTRL_ID_TBL || cid === CTRL_ID_GSO) && (r.data.readUInt32LE(4) & 1) === 1) inlineCtrls.push(k)
+        }
+      }
       if (r.tagId === TAG_PARA_LINE_SEG && r.level === 1) {
         hadSegs = true
         for (let off = 0; off + 36 <= r.data.length; off += 36) {
           const v = r.data.readInt32LE(off + 4)
           const h = r.data.readInt32LE(off + 24)
-          segEnd = v + r.data.readInt32LE(off + 8) + r.data.readInt32LE(off + 20)
-          segList.push({ v, vs: r.data.readInt32LE(off + 8), sp: r.data.readInt32LE(off + 20) })
+          const vs = r.data.readInt32LE(off + 8)
+          const sp = r.data.readInt32LE(off + 20)
+          segEnd = v + vs + sp
+          segList.push({ v, vs, sp })
           if (rf) {
             if (paraFirst) firstV = v
             paraFirst = false
             prevV = v
             prevH = h
+            prevSegEnd = segEnd
             continue
           }
           // HWPX 쪽 다단 예외(colCount>1일 때 h 우측 점프 배제)는 여기선 미적용 —
           // pairs 10쌍에서 HWPX와 결과 동일 검증. 다단 HWP5에서 어긋나면 그쪽 규칙 이식
           // 쪽 아래 절반의 같은 vertpos 는 새 쪽이 아니다(hwpx/page-boundary.ts 와 같은 규칙)
-          const brk = v < prevV || (paraFirst && v === prevV && h <= prevH && !(body > 0 && v >= body / 2))
+          const brk = v < prevV || (v === prevV && h <= prevH && (paraFirst ? !(body > 0 && v >= body / 2) : v === 0 && prevSegEnd > 0 && vs > 0))
           if (paraFirst) firstV = v
           if (paraFirst && pending && pending.movedFrom !== undefined && v > pending.movedFrom && !brokeByExplicit && !hasText) {
             // 통째 다음 쪽으로 간 표 뒤 앵커 쪽 바닥의 빈 문단(hwpx/page-boundary.ts 와 같다)
@@ -239,6 +361,7 @@ function detectPass(records: HwpRecord[], reflowFrom: Set<number>): Hwp5SectionP
           paraFirst = false
           prevV = v
           prevH = h
+          prevSegEnd = segEnd
         }
       }
       // 신호 3: top-level 표(CTRL_HEADER 'tbl ', level 1)의 내부 분할
@@ -293,6 +416,7 @@ function detectPass(records: HwpRecord[], reflowFrom: Set<number>): Hwp5SectionP
       const flow = placed?.flow
       // 한 쪽에 든 표의 바닥은 저장 높이로(행 높이로 잰 바닥은 한컴이 그린 표보다 클 수 있다)
       if (flow && tablePushesText(r.data, bodyW)) tableFloor = { page: base + flow.pages, y: flow.pages ? flow.end : flow.top + ft!.declared }
+      if (breaks) hwp5CellParaPages(records, k + 1, ce, base, cellPages, rowPages, ctrlPages)
       // 글 없는 앵커 문단의 하나뿐인 표가 통째 다음 쪽에서 시작하면 문단(표 블록) 쪽도 그 쪽
       if (flow && !chain && !placed?.shift && flow.rowPage[0] > 0 && tables.length === 1 && !hasText) paraPg = startPage + flow.rowPage[0]
       if (breaks || (ft && flow)) {
@@ -309,6 +433,7 @@ function detectPass(records: HwpRecord[], reflowFrom: Set<number>): Hwp5SectionP
           rowPages.set(k, flow.rowPage.map(d => base + d))
           if (flow.rowEnd.some((d, r) => d > flow.rowPage[r])) rowEnds.set(k, flow.rowEnd.map(d => base + d))
           applyLineMarks(ft!, flow, base, rowPages, cellPages)
+          if (breaks === flow.pages) hwp5CellParaPages(records, k + 1, ce, base, cellPages, rowPages, ctrlPages, flow.rowPage)
         }
         // 여러 쪽에 걸치는데 행 쪽을 모르는 표: 빈 목록 → 칸에 짐작 표시만(행별 쪽 범위, #373)
         else if (span > 0) rowPages.set(k, [])
@@ -337,9 +462,8 @@ function detectPass(records: HwpRecord[], reflowFrom: Set<number>): Hwp5SectionP
     }
     if (hadSegs) parasWithSegs++
     if (unresolved) uncertainFrom ??= startPage
-    // 글자처럼 놓은 표가 든 줄이 캐시에서 문단 시작 쪽보다 뒤 쪽이면 표 블록을 그 쪽에 (청양 서식: 두 서식 표 중 둘째 표의 줄이 2쪽)
-    if (linePos.length > 1 && linePos[linePos.length - 1][1] > startPage && paraText) for (const [k] of tables) {
-      if (records[k].data.length < 8 || (records[k].data.readUInt32LE(4) & 1) !== 1) continue
+    // 글자처럼 놓은 개체(표·그림·도형)가 든 줄이 캐시에서 문단 시작 쪽보다 뒤 쪽이면 그 개체 블록을 그 쪽에 (청양 서식: 두 서식 표 중 둘째 표의 줄이 2쪽)
+    if (linePos.length > 1 && linePos[linePos.length - 1][1] > startPage && paraText) for (const k of inlineCtrls) {
       const pos = ctrlCharPos(paraText, ctrlOrd.get(k) ?? -1)
       let page = startPage
       for (const [tp, pg] of linePos) if (tp <= pos) page = pg

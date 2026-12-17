@@ -345,8 +345,8 @@ function applyCtrlEffect(ctrl: ParsedCtrl, records: HwpRecord[], ctx: Hwp5Ctx): 
   switch (ctrl.id) {
     case CTRL_TBL: {
       // 표를 세우지 않은 표(칸 예산)는 칸 글 문단이 표 자리에 온다
-      // 글자처럼 놓은 표가 든 줄이 뒤 쪽이면 표와 그 안 블록을 그 쪽에 (프리패스 ctrlPages)
-      const cp = ctx.depth === 0 && ctx.pageMap ? ctx.pageMap.ctrlPages?.get(ctrl.childStart - 1) : undefined
+      // 글자처럼 놓은 표가 든 줄이 뒤 쪽이면 표와 그 안 블록을 그 쪽에 (프리패스 ctrlPages — 본문·칸 안 중첩 표 모두)
+      const cp = ctx.pageMap?.ctrlPages?.get(ctrl.childStart - 1)
       const paraPage = ctx.page
       if (cp !== undefined) ctx.page = ctx.pageMap!.base + cp + 1
       const out = parseTableControl(ctrl, records, ctx)
@@ -356,8 +356,12 @@ function applyCtrlEffect(ctrl: ParsedCtrl, records: HwpRecord[], ctx: Hwp5Ctx): 
       return
     }
     case CTRL_GSO: {
+      const cp = ctx.pageMap?.ctrlPages?.get(ctrl.childStart - 1)
+      const paraPage = ctx.page
+      if (cp !== undefined) ctx.page = ctx.pageMap!.base + cp + 1
       const blocks = parseGsoControl(ctrl, records, ctx)
       if (blocks.length > 0) ctrl.afterBlocks = blocks
+      ctx.page = paraPage
       return
     }
     case CTRL_EQED: {
